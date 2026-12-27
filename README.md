@@ -2,7 +2,7 @@
 
 `lean-libs` makes npm libraries easy to use in static, vendored, and zero-dependency projects.
 
-It takes an npm package [or a local entry file for tree-shaking] and bundles it with TypeScript definitions directly into your project, targeting either the **browser (UMD)** or **Node.js (ESM/CJS)**.
+It takes an npm package, *or a local entry file for tree-shaking*, and bundles it with TypeScript definitions directly into your project, targeting either the **browser (UMD)** or **Node.js (ESM/CJS)**.
 
 Useful for **Astro, static sites, Web Components, Node scripts, and projects that don't want runtime package dependencies.**
 
@@ -26,8 +26,8 @@ lean-libs node colord
 
 `<target>` can be either:
 
-- An **npm package name** (e.g., `colord`, `chart.js`) — installed in a temporary directory so nothing is added to your project's dependencies.
-- A **local entry file** (e.g., `./index.js`, `./lodash-subset.ts`) — bundled from your local `node_modules` for better tree-shaking.
+- An **npm package name** (e.g., `colord`, `chart.js`)  *installed in a temporary directory so nothing is added to your project's dependencies.*
+- A **local entry file** (e.g., `./index.js`, `./lodash-subset.ts`) *bundled from your local `node_modules` for better tree-shaking.*
 
 ## Commands & Options
 
