@@ -4,13 +4,9 @@ import { mkdirSync, rmSync, mkdtempSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
-import yargs from 'yargs';
-import { hideBin } from 'yargs/helpers';
-import { rollup } from 'rollup';
-import resolve from '@rollup/plugin-node-resolve';
-import commonjs from '@rollup/plugin-commonjs';
-import terser from '@rollup/plugin-terser';
-import { dts } from 'rollup-plugin-dts';
+import yargs from './libs/yargs.mjs';
+import { hideBin } from './libs/yargs.mjs';
+import { rollup, resolve, commonjs, terser, dts } from './libs/rollup.mjs'
 
 const nodeBuiltins = new Set([
   ...builtinModules,
