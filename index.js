@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { mkdirSync, rmSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, rmSync, mkdtempSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
@@ -17,6 +17,19 @@ const nodeBuiltins = new Set([
   ...builtinModules.map((m) => (m.startsWith('node:') ? m : `node:${m}`)),
 ]);
 const isNodeBuiltin = (id) => id.startsWith('node:') || nodeBuiltins.has(id);
+
+function isLocalTarget(targetInput) {
+  if (
+    targetInput.startsWith('./') ||
+    targetInput.startsWith('../') ||
+    path.isAbsolute(targetInput)
+  ) {
+    return true;
+  }
+
+  const candidate = path.resolve(process.cwd(), targetInput);
+  return existsSync(candidate) && statSync(candidate).isFile();
+}
 
 function resolveExportTarget(target, conditions) {
   if (!target) return null;
@@ -68,7 +81,7 @@ function resolveEntryPoint(pkgDir, pkgJson, mode) {
   return path.join(pkgDir, relPath);
 }
 
-function resolveTypesEntry(pkgDir, pkgJson, fallbackEntry) {
+function resolvePackageTypesEntry(pkgDir, pkgJson, fallbackEntry) {
   const exp = pkgJson.exports?.['.'];
 
   if (exp && typeof exp === 'object') {
@@ -92,7 +105,44 @@ function resolveTypesEntry(pkgDir, pkgJson, fallbackEntry) {
   return fallbackEntry.replace(/\.(m?js|cjs)$/, '.d.ts');
 }
 
-async function withInstalledPackage(pkgName, fn) {
+function resolveLocalTypesEntry(entryFile) {
+  if (/\.(d\.)?(m?ts|cts)$/.test(entryFile)) {
+    return entryFile;
+  }
+
+  for (const ext of ['.d.ts', '.d.mts', '.d.cts']) {
+    const candidate = entryFile.replace(/\.(m?js|cjs)$/, ext);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+async function withTarget(targetInput, customName, fn) {
+  if (isLocalTarget(targetInput)) {
+    const entryFile = path.resolve(process.cwd(), targetInput);
+    if (!existsSync(entryFile) || !statSync(entryFile).isFile()) {
+      throw new Error(`Entry file not found: ${entryFile}`);
+    }
+
+    const baseName = path.basename(entryFile, path.extname(entryFile));
+    const safeName = (customName || baseName).replace('/', '-');
+    const typesEntry = resolveLocalTypesEntry(entryFile);
+
+    await fn({
+      isLocal: true,
+      targetLabel: path.relative(process.cwd(), entryFile) || targetInput,
+      entryPoint: entryFile,
+      typesEntry,
+      safeName,
+      pkgName: null,
+    });
+    return;
+  }
+
+  const pkgName = targetInput;
   const tempDir = mkdtempSync(path.join(tmpdir(), 'lean-libs-'));
   try {
     console.log(`📦 Preparing temp directory at ${tempDir}...`);
@@ -106,33 +156,43 @@ async function withInstalledPackage(pkgName, fn) {
 
     const pkgDir = path.join(tempDir, 'node_modules', pkgName);
     const pkgJson = await Bun.file(path.join(pkgDir, 'package.json')).json();
+    const safeName = (customName || pkgName).replace('/', '-');
 
-    await fn({ pkgDir, pkgJson, safeName: pkgName.replace('/', '-') });
+    await fn({
+      isLocal: false,
+      targetLabel: pkgName,
+      pkgDir,
+      pkgJson,
+      safeName,
+      pkgName,
+    });
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
-async function bundleDts(pkgName, pkgDir, pkgJson, fallbackEntry) {
-  const typesEntry = resolveTypesEntry(pkgDir, pkgJson, fallbackEntry);
-  if (!(await Bun.file(typesEntry).exists())) {
-    console.warn(`⚠️  No type definitions found for ${pkgName}. Skipping .d.ts generation.`);
+async function bundleDts({ isLocal, typesEntry, pkgName, targetLabel }) {
+  if (!typesEntry || !(await Bun.file(typesEntry).exists())) {
+    console.warn(`⚠️  No type definitions found for ${targetLabel}. Skipping .d.ts generation.`);
     return null;
   }
 
-  console.log(`📝 Bundling type definitions from ${path.relative(pkgDir, typesEntry)}...`);
+  console.log(`📝 Bundling type definitions from ${typesEntry}...`);
   const dtsBundle = await rollup({
     input: typesEntry,
     plugins: [
       resolve({
-        extensions: ['.d.ts', '.ts', '.js'],
+        extensions: ['.d.ts', '.d.mts', '.d.cts', '.ts', '.js'],
         preferBuiltins: false,
       }),
       dts({ respectExternal: true }),
     ],
-    external: (id) =>
-      isNodeBuiltin(id) ||
-      (!id.startsWith('.') && !id.startsWith('/') && !id.includes(pkgName)),
+    external: (id) => {
+      if (isNodeBuiltin(id)) return true;
+      // For local entry files, inline imported package types too
+      if (isLocal) return false;
+      return !id.startsWith('.') && !id.startsWith('/') && !id.includes(pkgName);
+    },
   });
 
   const { output } = await dtsBundle.generate({ format: 'es' });
@@ -141,22 +201,29 @@ async function bundleDts(pkgName, pkgDir, pkgJson, fallbackEntry) {
 }
 
 async function runWeb(argv) {
-  const pkgName = argv.package;
-  const globalName =
-    argv['global-name'] || pkgName.replace(/[@\/\-]/g, '_').replace(/^_+/, '');
   const jsOutDir = path.resolve(process.cwd(), argv['js-out']);
   const dtsOutDir = path.resolve(process.cwd(), argv['dts-out']);
 
-  await withInstalledPackage(pkgName, async ({ pkgDir, pkgJson, safeName }) => {
-    const entryPoint = resolveEntryPoint(pkgDir, pkgJson, 'web');
-    const jsOutputFile = path.join(jsOutDir, `${safeName}.umd${argv.minify ? '.min' : ''}.js`);
-    const dtsOutputFile = path.join(dtsOutDir, `${safeName}.d.ts`);
+  await withTarget(argv.target, argv.name, async (ctx) => {
+    const entryPoint = ctx.isLocal
+      ? ctx.entryPoint
+      : resolveEntryPoint(ctx.pkgDir, ctx.pkgJson, 'web');
+    const typesEntry = ctx.isLocal
+      ? ctx.typesEntry
+      : resolvePackageTypesEntry(ctx.pkgDir, ctx.pkgJson, entryPoint);
+
+    const globalName =
+      argv['global-name'] ||
+      ctx.safeName.replace(/[@\/\-]/g, '_').replace(/^_+/, '');
+
+    const jsOutputFile = path.join(jsOutDir, `${ctx.safeName}.umd${argv.minify ? '.min' : ''}.js`);
+    const dtsOutputFile = path.join(dtsOutDir, `${ctx.safeName}.d.ts`);
     const outputs = [];
 
     mkdirSync(jsOutDir, { recursive: true });
     mkdirSync(dtsOutDir, { recursive: true });
 
-    console.log(`⚡ Bundling Web UMD → ${jsOutputFile}...`);
+    console.log(`⚡ Bundling Web UMD (${ctx.targetLabel}) → ${jsOutputFile}...`);
     const jsBundle = await rollup({
       input: entryPoint,
       plugins: [
@@ -191,7 +258,12 @@ if (typeof ${globalName} === 'object' && ${globalName} !== null) {
     await Bun.write(jsOutputFile, (await Bun.file(jsOutputFile).text()) + extra);
     outputs.push(jsOutputFile);
 
-    const bundledDts = await bundleDts(pkgName, pkgDir, pkgJson, entryPoint);
+    const bundledDts = await bundleDts({
+      isLocal: ctx.isLocal,
+      typesEntry,
+      pkgName: ctx.pkgName,
+      targetLabel: ctx.targetLabel,
+    });
     if (bundledDts) {
       const typeAlias =
         globalName.charAt(0).toUpperCase() +
@@ -217,27 +289,32 @@ declare global {
 }
 
 async function runNode(argv) {
-  const pkgName = argv.package;
   const format = argv.format;
   const outDir = path.resolve(process.cwd(), argv.out);
   const dtsOutDir = argv['dts-out'] ? path.resolve(process.cwd(), argv['dts-out']) : outDir;
 
-  await withInstalledPackage(pkgName, async ({ pkgDir, pkgJson, safeName }) => {
-    const entryPoint = resolveEntryPoint(
-      pkgDir,
-      pkgJson,
-      format === 'cjs' ? 'node-cjs' : 'node-esm'
-    );
+  await withTarget(argv.target, argv.name, async (ctx) => {
+    const entryPoint = ctx.isLocal
+      ? ctx.entryPoint
+      : resolveEntryPoint(
+          ctx.pkgDir,
+          ctx.pkgJson,
+          format === 'cjs' ? 'node-cjs' : 'node-esm'
+        );
+    const typesEntry = ctx.isLocal
+      ? ctx.typesEntry
+      : resolvePackageTypesEntry(ctx.pkgDir, ctx.pkgJson, entryPoint);
+
     const ext = format === 'cjs' ? 'cjs' : 'mjs';
     const dtsExt = format === 'cjs' ? 'd.cts' : 'd.mts';
-    const nodeOutputFile = path.join(outDir, `${safeName}.${ext}`);
-    const nodeDtsFile = path.join(dtsOutDir, `${safeName}.${dtsExt}`);
+    const nodeOutputFile = path.join(outDir, `${ctx.safeName}.${ext}`);
+    const nodeDtsFile = path.join(dtsOutDir, `${ctx.safeName}.${dtsExt}`);
     const outputs = [];
 
     mkdirSync(outDir, { recursive: true });
     mkdirSync(dtsOutDir, { recursive: true });
 
-    console.log(`🟢 Bundling Node (${format.toUpperCase()}) → ${nodeOutputFile}...`);
+    console.log(`🟢 Bundling Node (${format.toUpperCase()}, ${ctx.targetLabel}) → ${nodeOutputFile}...`);
     const nodeBundle = await rollup({
       input: entryPoint,
       external: (id) => isNodeBuiltin(id),
@@ -264,7 +341,12 @@ async function runNode(argv) {
     await nodeBundle.close();
     outputs.push(nodeOutputFile);
 
-    const bundledDts = await bundleDts(pkgName, pkgDir, pkgJson, entryPoint);
+    const bundledDts = await bundleDts({
+      isLocal: ctx.isLocal,
+      typesEntry,
+      pkgName: ctx.pkgName,
+      targetLabel: ctx.targetLabel,
+    });
     if (bundledDts) {
       await Bun.write(nodeDtsFile, bundledDts);
       outputs.push(nodeDtsFile);
@@ -278,12 +360,17 @@ try {
   await yargs(hideBin(process.argv))
     .scriptName('lean-libs')
     .command(
-      'web <package>',
-      'Bundle an npm package as a browser UMD file with global Window types',
+      'web <target>',
+      'Bundle an npm package or local entry file as a browser UMD bundle',
       (y) =>
         y
-          .positional('package', {
-            describe: 'The npm package name to bundle (e.g., colord)',
+          .positional('target', {
+            describe: 'npm package name (e.g., colord) or local entry file (e.g., ./index.js)',
+            type: 'string',
+          })
+          .option('name', {
+            alias: 'n',
+            describe: 'Override the output filename (without extension)',
             type: 'string',
           })
           .option('js-out', {
@@ -300,7 +387,7 @@ try {
           })
           .option('global-name', {
             alias: 'g',
-            describe: 'Global window variable name for UMD (defaults to package name)',
+            describe: 'Global window variable name for UMD (defaults to name/package)',
             type: 'string',
           })
           .option('minify', {
@@ -312,12 +399,17 @@ try {
       runWeb
     )
     .command(
-      'node <package>',
-      'Bundle an npm package as a vendored Node module (ESM or CJS)',
+      'node <target>',
+      'Bundle an npm package or local entry file as a vendored Node module (ESM or CJS)',
       (y) =>
         y
-          .positional('package', {
-            describe: 'The npm package name to bundle (e.g., colord)',
+          .positional('target', {
+            describe: 'npm package name (e.g., colord) or local entry file (e.g., ./index.js)',
+            type: 'string',
+          })
+          .option('name', {
+            alias: 'n',
+            describe: 'Override the output filename (without extension)',
             type: 'string',
           })
           .option('format', {
